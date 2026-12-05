@@ -52,7 +52,8 @@ pub fn peak_in_range(buf: &SoundBuffer, start_sec: f32, end_sec: f32) -> f32 {
         .fold(0.0_f32, |acc, v| acc.max(v.abs()))
 }
 
-/// Writes the trimmed segment `[start_sec, end_sec]` as a 32-bit float stereo WAV file.
+/// Writes the trimmed segment `[start_sec, end_sec]` atomically as a 32-bit float stereo WAV file
+/// (writes to a temporary sibling file, finalizes, then atomically replaces the destination path).
 pub fn export_trimmed_wav(
     buf: &SoundBuffer,
     start_sec: f32,
@@ -69,20 +70,49 @@ pub fn export_trimmed_wav(
 
     let spec = hound::WavSpec {
         channels: 2,
-        sample_rate: buf.sample_rate,
+        sample_rate: buf.sample_rate.max(8_000),
         bits_per_sample: 32,
         sample_format: hound::SampleFormat::Float,
     };
-    let mut writer = hound::WavWriter::create(out_path, spec)
-        .map_err(|e| format!("Failed to create WAV file: {}", e))?;
-    for &sample in &buf.data[s * 2..e * 2] {
+
+    let tmp_name = format!(
+        ".{}.soundyh_tmp_{}.wav",
+        out_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("export"),
+        std::process::id()
+    );
+    let tmp_path = match out_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    };
+
+    let write_res: Result<(), String> = (|| {
+        let mut writer = hound::WavWriter::create(&tmp_path, spec)
+            .map_err(|e| format!("Failed to create temporary WAV file: {}", e))?;
+        for &sample in &buf.data[s * 2..e * 2] {
+            let safe = if sample.is_finite() { sample } else { 0.0 };
+            writer
+                .write_sample(safe)
+                .map_err(|e| format!("Failed to write WAV sample: {}", e))?;
+        }
         writer
-            .write_sample(sample)
-            .map_err(|e| format!("Failed to write WAV sample: {}", e))?;
+            .finalize()
+            .map_err(|e| format!("Failed to finalize WAV file: {}", e))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    writer
-        .finalize()
-        .map_err(|e| format!("Failed to finalize WAV file: {}", e))?;
+
+    if let Err(err) = std::fs::rename(&tmp_path, out_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to finalize destination WAV file: {}", err));
+    }
+
     Ok(e - s)
 }
 
@@ -545,4 +575,33 @@ fn draw_handle(painter: &egui::Painter, inner: Rect, x: f32, color: Color32, lab
         egui::FontId::proportional(8.0),
         Color32::BLACK,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_export_trimmed_wav_atomic_create_and_overwrite() {
+        let buf = SoundBuffer::create_synth_beep(440.0, 0.1, 44100, "beep");
+        let out_path = std::env::temp_dir().join(format!(
+            "soundyh_atomic_export_{}.wav",
+            std::process::id()
+        ));
+
+        // 1. Create fresh file atomically
+        let frames1 = export_trimmed_wav(&buf, 0.0, 0.05, &out_path).expect("initial wav export");
+        assert!(frames1 > 0);
+        assert!(out_path.exists());
+
+        // 2. Overwrite existing file atomically
+        let frames2 = export_trimmed_wav(&buf, 0.01, 0.08, &out_path).expect("overwrite wav export");
+        assert!(frames2 > frames1);
+
+        let reader = hound::WavReader::open(&out_path).expect("valid exported wav");
+        assert_eq!(reader.spec().channels, 2);
+        assert_eq!(reader.spec().sample_rate, 44100);
+        drop(reader);
+        let _ = std::fs::remove_file(&out_path);
+    }
 }

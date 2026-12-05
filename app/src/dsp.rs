@@ -51,6 +51,30 @@ impl Default for DspParams {
 }
 
 impl DspParams {
+    pub fn sanitize(&mut self) {
+        let clamp_finite = |v: f32, lo: f32, hi: f32, def: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                def
+            }
+        };
+
+        self.eq_low = clamp_finite(self.eq_low, -12.0, 12.0, 0.0);
+        self.eq_mid = clamp_finite(self.eq_mid, -12.0, 12.0, 0.0);
+        self.eq_high = match self.filter_mode {
+            FilterMode::Eq => clamp_finite(self.eq_high, -12.0, 12.0, 0.0),
+            FilterMode::Lowpass => clamp_finite(self.eq_high, 40.0, 18000.0, 1200.0),
+            FilterMode::Highpass => clamp_finite(self.eq_high, 40.0, 18000.0, 400.0),
+        };
+        self.resonance = clamp_finite(self.resonance, 0.0, 1.0, 0.0);
+        self.distortion_wet = clamp_finite(self.distortion_wet, 0.0, 1.0, 0.0);
+        self.distortion_drive = clamp_finite(self.distortion_drive, 0.0, 1.0, 0.5);
+        self.ring_mod_wet = clamp_finite(self.ring_mod_wet, 0.0, 1.0, 0.0);
+        self.ring_mod_freq = clamp_finite(self.ring_mod_freq, 20.0, 2000.0, 220.0);
+        self.reverb_wet = clamp_finite(self.reverb_wet, 0.0, 1.0, 0.0);
+    }
+
     pub fn is_bypass(&self) -> bool {
         self.filter_mode == FilterMode::Eq
             && self.eq_low.abs() < 0.05
@@ -554,8 +578,10 @@ mod tests {
     fn test_eq_low_boost_affects_bass_not_treble() {
         let sr = 48000.0;
         let flat = DspParams::default();
-        let mut low_boost = DspParams::default();
-        low_boost.eq_low = 12.0;
+        let low_boost = DspParams {
+            eq_low: 12.0,
+            ..Default::default()
+        };
 
         let (base_low, _) = measure_sine_rms(80.0, sr, &flat);
         let (boosted_low, _) = measure_sine_rms(80.0, sr, &low_boost);
@@ -573,8 +599,10 @@ mod tests {
     fn test_eq_high_cut_affects_treble_not_bass() {
         let sr = 48000.0;
         let flat = DspParams::default();
-        let mut high_cut = DspParams::default();
-        high_cut.eq_high = -12.0;
+        let high_cut = DspParams {
+            eq_high: -12.0,
+            ..Default::default()
+        };
 
         let (base_low, _) = measure_sine_rms(80.0, sr, &flat);
         let (cut_low, _) = measure_sine_rms(80.0, sr, &high_cut);
@@ -593,9 +621,11 @@ mod tests {
         let sr = 48000.0;
         let flat = DspParams::default();
 
-        let mut lp = DspParams::default();
-        lp.filter_mode = FilterMode::Lowpass;
-        lp.eq_high = 500.0; // 500 Hz cutoff
+        let lp = DspParams {
+            filter_mode: FilterMode::Lowpass,
+            eq_high: 500.0, // 500 Hz cutoff
+            ..Default::default()
+        };
         assert!(!lp.is_bypass());
 
         let (base_low, _) = measure_sine_rms(100.0, sr, &flat);
@@ -608,9 +638,11 @@ mod tests {
         assert!(lp_low_db.abs() < 1.5, "LP 500Hz should pass 100Hz, got {lp_low_db}dB");
         assert!(lp_high_db < -25.0, "LP 500Hz should attenuate 6kHz, got {lp_high_db}dB");
 
-        let mut hp = DspParams::default();
-        hp.filter_mode = FilterMode::Highpass;
-        hp.eq_high = 2000.0;
+        let hp = DspParams {
+            filter_mode: FilterMode::Highpass,
+            eq_high: 2000.0,
+            ..Default::default()
+        };
         let (hp_low, _) = measure_sine_rms(100.0, sr, &hp);
         let (hp_high, _) = measure_sine_rms(6000.0, sr, &hp);
         let hp_low_db = 20.0 * (hp_low / base_low).log10();
@@ -622,9 +654,11 @@ mod tests {
     #[test]
     fn test_distortion_stays_bounded_and_adds_saturation() {
         let sr = 48000.0;
-        let mut dist = DspParams::default();
-        dist.distortion_wet = 1.0;
-        dist.distortion_drive = 0.8;
+        let dist = DspParams {
+            distortion_wet: 1.0,
+            distortion_drive: 0.8,
+            ..Default::default()
+        };
         let (rms, peak) = measure_sine_rms(440.0, sr, &dist);
         assert!(peak <= 1.01, "Distortion peak exceeded 1.0: {peak}");
         assert!(rms > 0.45, "Distortion should saturate loudly without collapsing, rms={rms}");
@@ -633,9 +667,11 @@ mod tests {
     #[test]
     fn test_ring_mod_creates_modulation_cleanly() {
         let sr = 48000.0;
-        let mut rm = DspParams::default();
-        rm.ring_mod_wet = 1.0;
-        rm.ring_mod_freq = 220.0;
+        let rm = DspParams {
+            ring_mod_wet: 1.0,
+            ring_mod_freq: 220.0,
+            ..Default::default()
+        };
         let (rms, peak) = measure_sine_rms(440.0, sr, &rm);
         assert!(peak <= 0.55, "Ring mod peak should not clip: {peak}");
         assert!(rms > 0.15 && rms < 0.35, "Unexpected ring mod RMS: {rms}");
@@ -646,9 +682,11 @@ mod tests {
         let sr = 48000.0;
         let measure_tail = |preset: ReverbPreset| -> (f32, f32) {
             let mut dsp = VoiceDspState::new(sr as u32);
-            let mut params = DspParams::default();
-            params.reverb_wet = 0.6;
-            params.reverb_preset = preset;
+            let params = DspParams {
+                reverb_wet: 0.6,
+                reverb_preset: preset,
+                ..Default::default()
+            };
             let mut tail_energy = 0.0_f64;
             let mut peak = 0.0_f32;
             // Short 20ms burst followed by 0.8s silence

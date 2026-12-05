@@ -20,10 +20,15 @@ pub struct AudioFileInfo {
     pub path: PathBuf,
 }
 
+pub const MAX_SIDEBAR_FILES: usize = 2_000;
+
 pub fn scan_audio_folder(path: &std::path::Path) -> Vec<AudioFileInfo> {
     let mut files = Vec::new();
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
+            if files.len() >= MAX_SIDEBAR_FILES {
+                break;
+            }
             let p = entry.path();
             if p.is_file() {
                 if let Some(ext) = p.extension().and_then(|s| s.to_str()) {

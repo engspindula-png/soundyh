@@ -976,6 +976,7 @@ pub fn draw_tactile_keycap(
 }
 
 /// Renders crisp backlit keyboard / hardware lettering with dark contrast shadow + soft luminous halo.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_backlit_text(
     painter: &egui::Painter,
     pos: Pos2,

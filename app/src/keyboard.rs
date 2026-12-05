@@ -1,5 +1,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Read;
+
+pub const MAX_PROFILE_JSON_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB hard cap for profile JSON
+pub const MAX_PROFILE_KEYS: usize = 256;
+
+/// Returns true if a path targets a Windows UNC network share (`\\server\share`), forward-slash
+/// network path (`//server/share`), or Windows device namespace (`\\.\`, `\\?\`).
+pub fn is_unc_or_device_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    trimmed.starts_with(r"\\") || trimmed.starts_with("//")
+}
 
 /// Trigger modes for assigned samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -228,6 +239,35 @@ impl KeyConfig {
         self.trim_end_sec = None;
         self.dsp = crate::dsp::DspParams::default();
     }
+
+    /// Clamps every numeric parameter to safe finite audio bounds and strips unsafe UNC paths.
+    pub fn sanitize(&mut self) {
+        let clamp_finite = |v: f32, lo: f32, hi: f32, def: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                def
+            }
+        };
+
+        self.volume = clamp_finite(self.volume, 0.0, 2.0, 1.0);
+        self.pan = clamp_finite(self.pan, -1.0, 1.0, 0.0);
+        self.pitch_semitones = clamp_finite(self.pitch_semitones, -24.0, 24.0, 0.0);
+        self.fade_in_ms = clamp_finite(self.fade_in_ms, 0.0, 5000.0, 0.0);
+        self.fade_out_ms = clamp_finite(self.fade_out_ms, 0.0, 5000.0, 20.0);
+        self.trim_start_sec = clamp_finite(self.trim_start_sec, 0.0, 86_400.0, 0.0);
+        self.trim_end_sec = self
+            .trim_end_sec
+            .filter(|&end| end.is_finite() && end > self.trim_start_sec && end <= 86_400.0);
+        self.dsp.sanitize();
+
+        if let Some(ref path) = self.sample_path {
+            if is_unc_or_device_path(path) {
+                self.sample_path = None;
+                self.sample_name = None;
+            }
+        }
+    }
 }
 
 /// Definition of a single physical/graphical key on the keyboard map.
@@ -330,12 +370,70 @@ impl KeymapProfile {
             })
     }
 
+    /// Sanitizes all profile values after deserialization to guard against malformed/extreme JSON.
+    pub fn sanitize(&mut self) {
+        self.master_volume = if self.master_volume.is_finite() {
+            self.master_volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+
+        if self.keys.len() > MAX_PROFILE_KEYS {
+            let keep: HashMap<String, KeyConfig> = self
+                .keys
+                .drain()
+                .take(MAX_PROFILE_KEYS)
+                .collect();
+            self.keys = keep;
+        }
+        if self.quick_pads.len() > MAX_PROFILE_KEYS {
+            let keep: HashMap<String, KeyConfig> = self
+                .quick_pads
+                .drain()
+                .take(MAX_PROFILE_KEYS)
+                .collect();
+            self.quick_pads = keep;
+        }
+
+        for cfg in self.keys.values_mut() {
+            cfg.sanitize();
+        }
+        for cfg in self.quick_pads.values_mut() {
+            cfg.sanitize();
+        }
+    }
+
     pub fn load_from_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self, String> {
-        let file = std::fs::File::open(path.as_ref())
+        let path_ref = path.as_ref();
+        if let Some(p_str) = path_ref.to_str() {
+            if is_unc_or_device_path(p_str) {
+                return Err("Caminhos de rede UNC não são permitidos por segurança.".to_string());
+            }
+        }
+
+        let file = std::fs::File::open(path_ref)
             .map_err(|e| format!("Failed to open file: {}", e))?;
-        let reader = std::io::BufReader::new(file);
-        let profile = serde_json::from_reader(reader)
+        if let Ok(meta) = file.metadata() {
+            if meta.len() > MAX_PROFILE_JSON_BYTES {
+                return Err(format!(
+                    "Arquivo de perfil excede o limite de {} MiB.",
+                    MAX_PROFILE_JSON_BYTES / (1024 * 1024)
+                ));
+            }
+        }
+
+        let mut buf = Vec::new();
+        std::io::BufReader::new(file)
+            .take(MAX_PROFILE_JSON_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to read profile file: {}", e))?;
+        if buf.len() as u64 > MAX_PROFILE_JSON_BYTES {
+            return Err("Arquivo de perfil excede o limite máximo de 2 MiB.".to_string());
+        }
+
+        let mut profile: Self = serde_json::from_slice(&buf)
             .map_err(|e| format!("Failed to parse profile JSON: {}", e))?;
+        profile.sanitize();
         Ok(profile)
     }
 
@@ -460,4 +558,77 @@ pub fn get_standard_qwerty_rows() -> Vec<Vec<KeyDef>> {
             KeyDef::new("ArrowUp", "▲", Some("Up"), 1.0, Some(egui::Key::ArrowUp)),
         ],
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_profile_sanitize_clamps_extreme_values_and_blocks_unc() {
+        let mut prof = KeymapProfile {
+            master_volume: f32::INFINITY,
+            ..Default::default()
+        };
+        let mut key = KeyConfig {
+            volume: 1e38,
+            pan: f32::NAN,
+            pitch_semitones: 20_000.0,
+            fade_in_ms: -500.0,
+            fade_out_ms: 999_999.0,
+            trim_start_sec: -10.0,
+            trim_end_sec: Some(f32::NAN),
+            sample_path: Some(r"\\attacker-host\share\leak.wav".to_string()),
+            sample_name: Some("leak".to_string()),
+            ..Default::default()
+        };
+        key.dsp.eq_low = 999.0;
+        key.dsp.ring_mod_freq = 1e9;
+        key.dsp.reverb_wet = f32::NEG_INFINITY;
+        prof.keys.insert("Q".to_string(), key);
+
+        let key2 = KeyConfig {
+            sample_path: Some("//evil.local/share/clip.mp3".to_string()),
+            ..Default::default()
+        };
+        prof.keys.insert("W".to_string(), key2);
+
+        prof.sanitize();
+
+        assert!((prof.master_volume - 1.0).abs() < 1e-6);
+        let q = &prof.keys["Q"];
+        assert!((q.volume - 2.0).abs() < 1e-6);
+        assert!((q.pan - 0.0).abs() < 1e-6);
+        assert!((q.pitch_semitones - 24.0).abs() < 1e-6);
+        assert!((q.fade_in_ms - 0.0).abs() < 1e-6);
+        assert!((q.fade_out_ms - 5000.0).abs() < 1e-6);
+        assert!((q.trim_start_sec - 0.0).abs() < 1e-6);
+        assert!(q.trim_end_sec.is_none());
+        assert!(q.sample_path.is_none(), "UNC sample_path must be stripped");
+        assert!(q.sample_name.is_none());
+        assert!((q.dsp.eq_low - 12.0).abs() < 1e-6);
+        assert!((q.dsp.ring_mod_freq - 2000.0).abs() < 1e-6);
+        assert!((q.dsp.reverb_wet - 0.0).abs() < 1e-6);
+        assert!(prof.keys["W"].sample_path.is_none());
+    }
+
+    #[test]
+    fn test_profile_load_rejects_oversized_and_corrupted_json() {
+        let tmp_dir = std::env::temp_dir();
+        let big_path = tmp_dir.join(format!("soundyh_oversize_{}.json", std::process::id()));
+        let bad_path = tmp_dir.join(format!("soundyh_corrupt_{}.json", std::process::id()));
+
+        // > 2 MiB file
+        let big_data = vec![b' '; (MAX_PROFILE_JSON_BYTES as usize) + 64];
+        std::fs::write(&big_path, &big_data).expect("write temp big file");
+        let res_big = KeymapProfile::load_from_file(&big_path);
+        let _ = std::fs::remove_file(&big_path);
+        assert!(res_big.is_err(), "Oversized profile JSON must be rejected");
+
+        // Corrupted JSON
+        std::fs::write(&bad_path, b"{ not valid json").expect("write temp bad file");
+        let res_bad = KeymapProfile::load_from_file(&bad_path);
+        let _ = std::fs::remove_file(&bad_path);
+        assert!(res_bad.is_err(), "Corrupted JSON must return Err cleanly");
+    }
 }

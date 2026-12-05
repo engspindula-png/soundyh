@@ -12,5 +12,10 @@ fn main() {
         );
         res.compile()
             .expect("Falha ao embutir o ícone Windows (assets/icon.ico) no executável");
+
+        // Prevent local .pdb paths from being embedded into release binaries on MSVC
+        if std::env::var("PROFILE").as_deref() == Ok("release") {
+            println!("cargo:rustc-link-arg=/DEBUG:NONE");
+        }
     }
 }

@@ -16,7 +16,20 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 use crate::dsp::VoiceDspState;
-use crate::keyboard::TriggerMode;
+use crate::keyboard::{is_unc_or_device_path, TriggerMode};
+
+/// Hard cap on decoded frames per sample (~10 min stereo @ 48 kHz ≈ 220 MiB) to prevent OOM DoS.
+const MAX_DECODED_FRAMES: usize = 48_000 * 60 * 10;
+const MAX_CONSECUTIVE_RESETS: usize = 16;
+
+#[inline]
+fn sanitize_audio_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-4.0, 4.0)
+    } else {
+        0.0
+    }
+}
 
 /// Pre-decoded stereo audio buffer cached in RAM (interleaved L, R, L, R...).
 #[derive(Clone)]
@@ -68,6 +81,11 @@ impl SoundBuffer {
     /// Decode any supported audio file (WAV, MP3, FLAC, OGG) directly into interleaved 32-bit float stereo.
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let path_ref = path.as_ref();
+        if let Some(p_str) = path_ref.to_str() {
+            if is_unc_or_device_path(p_str) {
+                return Err("Caminhos de rede UNC não são permitidos por segurança.".to_string());
+            }
+        }
         let file = File::open(path_ref).map_err(|e| format!("Failed to open file: {}", e))?;
         let file_name = path_ref
             .file_name()
@@ -96,6 +114,9 @@ impl SoundBuffer {
             .codec_params
             .sample_rate
             .ok_or_else(|| "Missing sample rate in audio stream".to_string())?;
+        if !(8_000..=384_000).contains(&sample_rate) {
+            return Err(format!("Unsupported sample rate: {} Hz", sample_rate));
+        }
 
         let decoder_opts = DecoderOptions::default();
         let mut decoder = symphonia::default::get_codecs()
@@ -103,16 +124,24 @@ impl SoundBuffer {
             .map_err(|e| format!("Failed to initialize audio decoder: {}", e))?;
 
         let mut interleaved_stereo: Vec<f32> = Vec::new();
+        let mut consecutive_resets: usize = 0;
 
         loop {
             let packet = match format.next_packet() {
-                Ok(packet) => packet,
+                Ok(packet) => {
+                    consecutive_resets = 0;
+                    packet
+                }
                 Err(SymphoniaError::IoError(ref err))
                     if err.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
                     break;
                 }
                 Err(SymphoniaError::ResetRequired) => {
+                    consecutive_resets += 1;
+                    if consecutive_resets > MAX_CONSECUTIVE_RESETS {
+                        break;
+                    }
                     decoder.reset();
                     continue;
                 }
@@ -127,7 +156,12 @@ impl SoundBuffer {
 
             match decoder.decode(&packet) {
                 Ok(decoded) => {
-                    convert_to_stereo_f32(&decoded, &mut interleaved_stereo);
+                    let remaining_frames =
+                        MAX_DECODED_FRAMES.saturating_sub(interleaved_stereo.len() / 2);
+                    if remaining_frames == 0 {
+                        break;
+                    }
+                    convert_to_stereo_f32(&decoded, &mut interleaved_stereo, remaining_frames);
                 }
                 Err(SymphoniaError::DecodeError(_)) => {
                     continue;
@@ -188,152 +222,57 @@ impl SoundBuffer {
 }
 
 /// Helper converting arbitrary decoded symphonia buffers into standard interleaved f32 stereo.
-fn convert_to_stereo_f32(decoded: &AudioBufferRef, output: &mut Vec<f32>) {
-    match decoded {
-        AudioBufferRef::F32(buf) => {
-            let num_channels = buf.spec().channels.count();
-            let num_frames = buf.frames();
+/// Guards against 0-channel frames, truncated slices, NaN/Inf samples, and runaway memory usage.
+fn convert_to_stereo_f32(decoded: &AudioBufferRef, output: &mut Vec<f32>, max_frames: usize) {
+    if max_frames == 0 {
+        return;
+    }
+    macro_rules! push_stereo {
+        ($buf:expr, $conv:expr) => {{
+            let num_channels = $buf.spec().channels.count();
+            if num_channels == 0 {
+                return;
+            }
+            let num_frames = $buf.frames().min(max_frames);
+            if num_frames == 0 {
+                return;
+            }
+            let chan0 = $buf.chan(0);
             if num_channels == 1 {
-                let chan0 = buf.chan(0);
-                for &s in chan0.iter().take(num_frames) {
+                let n = num_frames.min(chan0.len());
+                for &raw in &chan0[..n] {
+                    let s = sanitize_audio_sample($conv(raw));
                     output.push(s);
                     output.push(s);
                 }
             } else {
-                let chan0 = buf.chan(0);
-                let chan1 = buf.chan(1);
-                for i in 0..num_frames {
-                    output.push(chan0[i]);
-                    output.push(chan1[i]);
+                let chan1 = $buf.chan(1);
+                let n = num_frames.min(chan0.len()).min(chan1.len());
+                for i in 0..n {
+                    output.push(sanitize_audio_sample($conv(chan0[i])));
+                    output.push(sanitize_audio_sample($conv(chan1[i])));
                 }
             }
-        }
-        AudioBufferRef::U8(buf) => {
-            let num_channels = buf.spec().channels.count();
-            let num_frames = buf.frames();
-            for i in 0..num_frames {
-                let s0 = (buf.chan(0)[i] as f32 - 128.0) / 128.0;
-                let s1 = if num_channels > 1 {
-                    (buf.chan(1)[i] as f32 - 128.0) / 128.0
-                } else {
-                    s0
-                };
-                output.push(s0);
-                output.push(s1);
-            }
-        }
-        AudioBufferRef::U16(buf) => {
-            let num_channels = buf.spec().channels.count();
-            let num_frames = buf.frames();
-            for i in 0..num_frames {
-                let s0 = (buf.chan(0)[i] as f32 - 32768.0) / 32768.0;
-                let s1 = if num_channels > 1 {
-                    (buf.chan(1)[i] as f32 - 32768.0) / 32768.0
-                } else {
-                    s0
-                };
-                output.push(s0);
-                output.push(s1);
-            }
-        }
-        AudioBufferRef::S16(buf) => {
-            let num_channels = buf.spec().channels.count();
-            let num_frames = buf.frames();
-            for i in 0..num_frames {
-                let s0 = buf.chan(0)[i] as f32 / 32768.0;
-                let s1 = if num_channels > 1 {
-                    buf.chan(1)[i] as f32 / 32768.0
-                } else {
-                    s0
-                };
-                output.push(s0);
-                output.push(s1);
-            }
-        }
-        AudioBufferRef::S24(buf) => {
-            let num_channels = buf.spec().channels.count();
-            let num_frames = buf.frames();
-            for i in 0..num_frames {
-                let s0 = buf.chan(0)[i].0 as f32 / 8388608.0;
-                let s1 = if num_channels > 1 {
-                    buf.chan(1)[i].0 as f32 / 8388608.0
-                } else {
-                    s0
-                };
-                output.push(s0);
-                output.push(s1);
-            }
-        }
-        AudioBufferRef::S32(buf) => {
-            let num_channels = buf.spec().channels.count();
-            let num_frames = buf.frames();
-            for i in 0..num_frames {
-                let s0 = buf.chan(0)[i] as f32 / 2147483648.0;
-                let s1 = if num_channels > 1 {
-                    buf.chan(1)[i] as f32 / 2147483648.0
-                } else {
-                    s0
-                };
-                output.push(s0);
-                output.push(s1);
-            }
-        }
-        AudioBufferRef::F64(buf) => {
-            let num_channels = buf.spec().channels.count();
-            let num_frames = buf.frames();
-            for i in 0..num_frames {
-                let s0 = buf.chan(0)[i] as f32;
-                let s1 = if num_channels > 1 {
-                    buf.chan(1)[i] as f32
-                } else {
-                    s0
-                };
-                output.push(s0);
-                output.push(s1);
-            }
-        }
-        AudioBufferRef::U24(buf) => {
-            let num_channels = buf.spec().channels.count();
-            let num_frames = buf.frames();
-            for i in 0..num_frames {
-                let s0 = (buf.chan(0)[i].0 as f32 - 8388608.0) / 8388608.0;
-                let s1 = if num_channels > 1 {
-                    (buf.chan(1)[i].0 as f32 - 8388608.0) / 8388608.0
-                } else {
-                    s0
-                };
-                output.push(s0);
-                output.push(s1);
-            }
-        }
-        AudioBufferRef::U32(buf) => {
-            let num_channels = buf.spec().channels.count();
-            let num_frames = buf.frames();
-            for i in 0..num_frames {
-                let s0 = (buf.chan(0)[i] as f32 - 2147483648.0) / 2147483648.0;
-                let s1 = if num_channels > 1 {
-                    (buf.chan(1)[i] as f32 - 2147483648.0) / 2147483648.0
-                } else {
-                    s0
-                };
-                output.push(s0);
-                output.push(s1);
-            }
-        }
-        AudioBufferRef::S8(buf) => {
-            let num_channels = buf.spec().channels.count();
-            let num_frames = buf.frames();
-            for i in 0..num_frames {
-                let s0 = buf.chan(0)[i] as f32 / 128.0;
-                let s1 = if num_channels > 1 {
-                    buf.chan(1)[i] as f32 / 128.0
-                } else {
-                    s0
-                };
-                output.push(s0);
-                output.push(s1);
-            }
-        }
+        }};
+    }
+
+    match decoded {
+        AudioBufferRef::F32(buf) => push_stereo!(buf, |v: f32| v),
+        AudioBufferRef::U8(buf) => push_stereo!(buf, |v: u8| (v as f32 - 128.0) / 128.0),
+        AudioBufferRef::U16(buf) => push_stereo!(buf, |v: u16| (v as f32 - 32768.0) / 32768.0),
+        AudioBufferRef::S16(buf) => push_stereo!(buf, |v: i16| v as f32 / 32768.0),
+        AudioBufferRef::S24(buf) => push_stereo!(buf, |v: symphonia::core::sample::i24| {
+            v.0 as f32 / 8_388_608.0
+        }),
+        AudioBufferRef::S32(buf) => push_stereo!(buf, |v: i32| v as f32 / 2_147_483_648.0),
+        AudioBufferRef::F64(buf) => push_stereo!(buf, |v: f64| v as f32),
+        AudioBufferRef::U24(buf) => push_stereo!(buf, |v: symphonia::core::sample::u24| {
+            (v.0 as f32 - 8_388_608.0) / 8_388_608.0
+        }),
+        AudioBufferRef::U32(buf) => push_stereo!(buf, |v: u32| {
+            (v as f32 - 2_147_483_648.0) / 2_147_483_648.0
+        }),
+        AudioBufferRef::S8(buf) => push_stereo!(buf, |v: i8| v as f32 / 128.0),
     }
 }
 
@@ -420,7 +359,12 @@ pub struct Voice {
 impl Voice {
     /// Calculates constant-power pan coefficients.
     pub fn calc_pan(pan: f32) -> (f32, f32) {
-        let norm_pan = (pan.clamp(-1.0, 1.0) + 1.0) * 0.5; // [0.0, 1.0]
+        let safe_pan = if pan.is_finite() {
+            pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let norm_pan = (safe_pan + 1.0) * 0.5; // [0.0, 1.0]
         let theta = norm_pan * std::f32::consts::FRAC_PI_2;
         (theta.cos(), theta.sin())
     }
@@ -437,25 +381,45 @@ impl Voice {
         fade_out_frames: usize,
         trim_start_sec: f32,
         trim_end_sec: Option<f32>,
-        dsp_params: crate::dsp::DspParams,
+        mut dsp_params: crate::dsp::DspParams,
         output_sample_rate: u32,
     ) -> Self {
+        dsp_params.sanitize();
+        let safe_volume = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let safe_pitch = if pitch_semitones.is_finite() {
+            pitch_semitones.clamp(-24.0, 24.0)
+        } else {
+            0.0
+        };
+        let safe_out_sr = output_sample_rate.max(8_000);
+        let safe_src_sr = buffer.sample_rate.max(8_000);
+
         let (pan_l, pan_r) = Self::calc_pan(pan);
-        let semitone_factor = 2.0_f64.powf(pitch_semitones as f64 / 12.0);
-        let pitch_ratio =
-            (buffer.sample_rate as f64 / output_sample_rate.max(1) as f64) * semitone_factor;
+        let semitone_factor = 2.0_f64.powf(safe_pitch as f64 / 12.0);
+        let pitch_ratio = ((safe_src_sr as f64 / safe_out_sr as f64) * semitone_factor)
+            .clamp(0.01, 16.0);
 
         let total_buffer_frames = (buffer.data.len() / 2) as f64;
-        let start_frame = ((trim_start_sec.max(0.0) as f64) * buffer.sample_rate as f64)
+        let safe_trim_start = if trim_start_sec.is_finite() {
+            trim_start_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let start_frame = ((safe_trim_start as f64) * safe_src_sr as f64)
             .clamp(0.0, (total_buffer_frames - 1.0).max(0.0));
         let end_frame = trim_end_sec
+            .filter(|s| s.is_finite())
             .map(|s| {
-                (s.max(0.0) as f64 * buffer.sample_rate as f64)
+                (s.max(0.0) as f64 * safe_src_sr as f64)
                     .clamp(start_frame + 1.0, total_buffer_frames)
             })
             .unwrap_or(total_buffer_frames);
 
-        let fade_samples = (output_sample_rate as f32 * 0.003).max(1.0);
+        let fade_samples = (safe_out_sr as f32 * 0.003).max(1.0);
         let fade_step = 1.0 / fade_samples;
 
         Self {
@@ -463,7 +427,7 @@ impl Voice {
             buffer,
             frame_pos: start_frame,
             pitch_ratio,
-            volume,
+            volume: safe_volume,
             pan_l,
             pan_r,
             trigger_mode,
@@ -479,9 +443,9 @@ impl Voice {
             mute_fade: 1.0,
             pause_fade: 1.0,
             fade_step,
-            dsp_state: VoiceDspState::new(output_sample_rate),
+            dsp_state: VoiceDspState::new(safe_out_sr),
             dsp_params,
-            output_sample_rate: output_sample_rate.max(8000),
+            output_sample_rate: safe_out_sr,
             in_reverb_tail: false,
             tail_frames: 0,
             silent_tail_frames: 0,
@@ -494,7 +458,7 @@ impl Voice {
         let data = &self.buffer.data;
         let total_frames = data.len() / 2;
 
-        if total_frames == 0 {
+        if total_frames == 0 || !self.frame_pos.is_finite() || self.frame_pos < 0.0 {
             return None;
         }
 
@@ -522,9 +486,9 @@ impl Voice {
                 let offset = (self.frame_pos - self.start_frame) % loop_span;
                 self.frame_pos = self.start_frame + offset;
 
-                let idx0 = self.frame_pos.floor() as usize;
+                let idx0 = (self.frame_pos.floor() as usize).min(total_frames - 1);
                 let idx1 = (idx0 + 1).min(total_frames - 1);
-                let frac = (self.frame_pos - idx0 as f64) as f32;
+                let frac = (self.frame_pos - idx0 as f64).clamp(0.0, 1.0) as f32;
                 let l0 = data[idx0 * 2];
                 let r0 = data[idx0 * 2 + 1];
                 let l1 = data[idx1 * 2];
@@ -537,9 +501,9 @@ impl Voice {
                 return None;
             }
         } else {
-            let idx0 = self.frame_pos.floor() as usize;
+            let idx0 = (self.frame_pos.floor() as usize).min(total_frames - 1);
             let idx1 = (idx0 + 1).min(total_frames - 1);
-            let frac = (self.frame_pos - idx0 as f64) as f32;
+            let frac = (self.frame_pos - idx0 as f64).clamp(0.0, 1.0) as f32;
 
             let l0 = data[idx0 * 2];
             let r0 = data[idx0 * 2 + 1];
@@ -759,18 +723,30 @@ impl Mixer {
                     volume,
                     pan,
                     pitch_semitones,
-                    dsp,
+                    mut dsp,
                 } => {
+                    dsp.sanitize();
+                    let safe_vol = if volume.is_finite() {
+                        volume.clamp(0.0, 2.0)
+                    } else {
+                        1.0
+                    };
+                    let safe_pitch = if pitch_semitones.is_finite() {
+                        pitch_semitones.clamp(-24.0, 24.0)
+                    } else {
+                        0.0
+                    };
                     let (pan_l, pan_r) = Voice::calc_pan(pan);
-                    let semitone_factor = 2.0_f64.powf(pitch_semitones as f64 / 12.0);
+                    let semitone_factor = 2.0_f64.powf(safe_pitch as f64 / 12.0);
                     for v in self.voices.iter_mut() {
                         if v.key_id == key_id {
-                            v.volume = volume;
+                            v.volume = safe_vol;
                             v.pan_l = pan_l;
                             v.pan_r = pan_r;
-                            v.pitch_ratio = (v.buffer.sample_rate as f64
-                                / v.output_sample_rate.max(1) as f64)
-                                * semitone_factor;
+                            v.pitch_ratio = ((v.buffer.sample_rate.max(8_000) as f64
+                                / v.output_sample_rate.max(8_000) as f64)
+                                * semitone_factor)
+                                .clamp(0.01, 16.0);
                             v.dsp_params = dsp;
                         }
                     }
@@ -1048,9 +1024,20 @@ impl AudioEngine {
                 }
             };
 
-            let fade_in_frames = ((config.fade_in_ms / 1000.0) * self.sample_rate as f32) as usize;
+            let safe_fade_in_ms = if config.fade_in_ms.is_finite() {
+                config.fade_in_ms.clamp(0.0, 5000.0)
+            } else {
+                0.0
+            };
+            let safe_fade_out_ms = if config.fade_out_ms.is_finite() {
+                config.fade_out_ms.clamp(0.0, 5000.0)
+            } else {
+                20.0
+            };
+            let fade_in_frames =
+                ((safe_fade_in_ms / 1000.0) * self.sample_rate as f32) as usize;
             let fade_out_frames =
-                ((config.fade_out_ms / 1000.0) * self.sample_rate as f32) as usize;
+                ((safe_fade_out_ms / 1000.0) * self.sample_rate as f32) as usize;
 
             let _ = self.command_tx.send(AudioCommand::KeyDown {
                 key_id: key_id.to_string(),
@@ -1107,6 +1094,76 @@ impl AudioEngine {
     }
 
     pub fn set_master_volume(&self, vol: f32) {
-        let _ = self.command_tx.send(AudioCommand::SetMasterVolume(vol));
+        let safe_vol = if vol.is_finite() {
+            vol.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let _ = self.command_tx.send(AudioCommand::SetMasterVolume(safe_vol));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symphonia::core::audio::{AudioBuffer, Channels, SignalSpec};
+
+    #[test]
+    fn test_convert_to_stereo_handles_zero_channels_and_nan() {
+        // Unused / 0-channel buffer must not panic
+        let empty_buf = AudioBuffer::<f32>::unused();
+        let mut out = Vec::new();
+        convert_to_stereo_f32(&AudioBufferRef::F32(std::borrow::Cow::Owned(empty_buf)), &mut out, 64);
+        assert!(out.is_empty());
+
+        // Mono buffer containing NaN and Infinity must be sanitized to finite samples
+        let mono_spec = SignalSpec::new(44100, Channels::FRONT_LEFT);
+        let mut mono_buf = AudioBuffer::<f32>::new(4, mono_spec);
+        mono_buf.render_reserved(Some(4));
+        let ch = mono_buf.chan_mut(0);
+        ch[0] = 0.5;
+        ch[1] = f32::NAN;
+        ch[2] = f32::INFINITY;
+        ch[3] = f32::NEG_INFINITY;
+
+        convert_to_stereo_f32(&AudioBufferRef::F32(std::borrow::Cow::Owned(mono_buf)), &mut out, 2);
+        assert_eq!(out.len(), 4, "max_frames cap must stop at 2 stereo frames (4 samples)");
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!((out[0] - 0.5).abs() < 1e-6);
+        assert_eq!(out[2], 0.0, "NaN sample must be sanitized to 0.0");
+    }
+
+    #[test]
+    fn test_voice_extreme_params_never_panic_or_produce_nan() {
+        let buf = SoundBuffer::create_synth_beep(440.0, 0.05, 44100, "test");
+        let mut voice = Voice::new(
+            "Q".to_string(),
+            buf,
+            f32::NAN,
+            f32::INFINITY,
+            20_000.0, // Previously produced f64::INFINITY pitch_ratio -> OOB panic
+            TriggerMode::Restart,
+            0,
+            0,
+            -99.0,
+            Some(f32::NAN),
+            crate::dsp::DspParams::default(),
+            48000,
+        );
+        let mut rendered = 0usize;
+        while let Some((l, r)) = voice.next_frame() {
+            assert!(l.is_finite() && r.is_finite());
+            rendered += 1;
+            if rendered > 50_000 {
+                panic!("Voice failed to terminate cleanly");
+            }
+        }
+        assert!(rendered > 0);
+    }
+
+    #[test]
+    fn test_soundbuffer_rejects_unc_path() {
+        let res = SoundBuffer::load_from_file(r"\\attacker-host\share\audio.wav");
+        assert!(res.is_err());
     }
 }

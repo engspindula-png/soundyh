@@ -1,6 +1,6 @@
 [package]
 name = "soundyh"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Ultra-low-latency native QWERTY soundboard & live-performance sampler"
 
@@ -21,3 +21,9 @@ ureq = { version = "2", features = ["json"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"

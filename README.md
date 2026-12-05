@@ -73,7 +73,7 @@
 ## Download
 
 > [!TIP]
-> **100% Portável (~9,7 MB) — Sem instalador, sem dependências.**
+> **100% Portável (~7,8 MB) — Sem instalador, sem dependências.**
 > Basta baixar o `soundyh.exe` e executar diretamente de qualquer pasta ou pendrive. O Soundyh também possui **verificador automático de atualizações** silencioso integrado ao GitHub Releases: quando sair uma nova versão, um botão discreto aparece na barra superior.
 
 1. Acesse a página oficial da [**Última Release**](https://github.com/engspindula-png/soundyh/releases/latest).
@@ -124,7 +124,7 @@ SounDyh/
 │   ├── screenshot-full.jpg      # Preview do Modo Completo
 │   └── screenshot-compact.png   # Preview do Mini Deck DJ
 └── app/
-    ├── Cargo.toml               # Dependências e metadados (v1.0.0)
+    ├── Cargo.toml               # Dependências e metadados (v1.0.1)
     ├── build.rs                 # Embute ícone .ico e metadados nativos no .exe (winres)
     ├── assets/
     │   ├── icon.png             # Ícone RGBA 512x512 (janela e README)

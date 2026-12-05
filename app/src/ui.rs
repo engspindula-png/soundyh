@@ -150,6 +150,7 @@ impl SoundboardApp {
                     match KeymapProfile::load_from_file(&path) {
                         Ok(prof) => {
                             self.profile = prof;
+                            self.audio.set_master_volume(self.profile.master_volume);
                             self.status_msg = Some(format!(
                                 "Perfil carregado de {:?}",
                                 path.file_name().unwrap_or_default()
