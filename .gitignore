@@ -1,0 +1,20 @@
+# Rust / Cargo build artifacts
+/app/target/
+/target/
+*.pdb
+
+# Local workspace / Craft session metadata
+/build-activity.log
+/craft.json
+/feed.json
+/transcript.json
+/usage.json
+/capture/
+/inbox/
+/investigation.cany/
+/reference/
+
+# OS / Editor temporary files
+.DS_Store
+Thumbs.db
+desktop.ini

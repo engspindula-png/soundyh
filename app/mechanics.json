@@ -1,0 +1,56 @@
+{
+  "name": "SounDyh Soundboard & Live Performance Sampler",
+  "version": "1.0.0",
+  "author": "Antigravity Investigator",
+  "audio_engine": {
+    "latency_target_ms": 1.0,
+    "internal_format": "f32",
+    "channel_count": 2,
+    "default_sample_rate": 44100,
+    "max_concurrent_voices": 128,
+    "limiter": {
+      "type": "soft_knee_rational_tanh",
+      "threshold_db": -0.1,
+      "knee_width_db": 3.0
+    },
+    "panning_law": "equal_power_sqrt"
+  },
+  "supported_formats": [
+    "wav",
+    "mp3",
+    "flac",
+    "ogg"
+  ],
+  "trigger_modes": [
+    {
+      "mode": "Restart",
+      "description": "Retriggers voice from beginning, cutting previous instance of this key"
+    },
+    {
+      "mode": "Overlap",
+      "description": "Spawns concurrent overlapping voices without interrupting previous instances"
+    },
+    {
+      "mode": "ToggleStop",
+      "description": "Press to start, press again to fade out and stop"
+    },
+    {
+      "mode": "Loop",
+      "description": "Repeats indefinitely until toggled off or panic stop"
+    }
+  ],
+  "per_key_parameters": {
+    "volume": { "min": 0.0, "max": 2.0, "default": 1.0 },
+    "pan": { "min": -1.0, "max": 1.0, "default": 0.0 },
+    "pitch": { "min": 0.25, "max": 4.0, "default": 1.0 },
+    "fade_in_ms": { "min": 0, "max": 2000, "default": 5 },
+    "fade_out_ms": { "min": 0, "max": 5000, "default": 15 },
+    "color": { "default": "#3b82f6" }
+  },
+  "global_shortcuts": {
+    "Escape": "Panic Stop All Voices",
+    "Space": "Toggle Pause / Resume All",
+    "Ctrl+S": "Save Keymap Profile",
+    "Ctrl+O": "Open Keymap Profile"
+  }
+}
